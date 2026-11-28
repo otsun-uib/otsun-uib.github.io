@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  pages: write
 
 concurrency:
   group: notion-sync
@@ -28,6 +29,7 @@ jobs:
         run: python3 scripts/sync_notion.py
 
       - name: Commit changes, if any
+        id: commit
         run: |
           if git diff --quiet -- index.html; then
             echo "Sense canvis."
@@ -38,3 +40,16 @@ jobs:
           git add index.html
           git commit -m "Sync documentation from Notion"
           git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # Els pushes fets amb GITHUB_TOKEN no sempre disparen la publicació de
+      # Pages; la demanem explícitament.
+      - name: Request GitHub Pages build
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pages/builds"
