@@ -1,56 +1,69 @@
+"""Regenera el cos d'index.html a partir de la pàgina de Notion.
+
+Només substitueix el contingut de <div class="page-body"> ... </div></article>;
+la capçalera, el CSS i el logo d'index.html es mantenen tal com estan.
+
+Ús:  NOTION_TOKEN=... python3 scripts/sync_notion.py
+"""
+
 import html
 import json
 import os
+import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 PAGE_ID = "a79fdfa7-8765-4f82-a5fd-b159b3263c28"
-TOKEN = os.environ["NOTION_TOKEN"]
-INDEX = Path("index.html")
-
-HEADERS = {
-    "Authorization": f"Bearer {TOKEN}",
-    "Notion-Version": "2022-06-28",
-}
+INDEX = Path(__file__).resolve().parent.parent / "index.html"
+NOTION_VERSION = "2022-06-28"
 
 
-def get_children(block_id):
-    blocks = []
-    cursor = None
+def notion_get(path, token):
+    request = urllib.request.Request(
+        f"https://api.notion.com/v1/{path}",
+        headers={"Authorization": f"Bearer {token}", "Notion-Version": NOTION_VERSION},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")
+        hint = ""
+        if error.code == 401:
+            hint = " (el token no és vàlid)"
+        elif error.code == 404:
+            hint = (
+                " (la integració no té accés a la pàgina: a Notion, "
+                "'...' → Connections → afegeix la integració)"
+            )
+        raise RuntimeError(f"Notion ha respost {error.code}{hint}: {detail}") from None
 
+
+def get_children(block_id, token):
+    blocks, cursor = [], None
     while True:
         params = {"page_size": 100}
         if cursor:
             params["start_cursor"] = cursor
-
-        url = (
-            f"https://api.notion.com/v1/blocks/{block_id}/children?"
-            + urllib.parse.urlencode(params)
+        data = notion_get(
+            f"blocks/{block_id}/children?{urllib.parse.urlencode(params)}", token
         )
-        request = urllib.request.Request(url, headers=HEADERS)
-
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = json.load(response)
-
         blocks.extend(data["results"])
-
-        if not data["has_more"]:
+        if not data.get("has_more"):
             return blocks
-
-        cursor = data["next_cursor"]
+        cursor = data.get("next_cursor")
         if not cursor:
             raise RuntimeError("Notion indica més resultats, però no dona cursor.")
 
 
 def render_text(items):
     result = []
-
     for item in items:
         text = html.escape(item.get("plain_text", "")).replace("\n", "<br/>")
         annotations = item.get("annotations", {})
-
         for key, tag in [
             ("code", "code"),
             ("bold", "strong"),
@@ -63,72 +76,80 @@ def render_text(items):
 
         href = item.get("href")
         if href:
-            parsed = urllib.parse.urlparse(href)
-            if parsed.scheme not in ("http", "https", "mailto"):
+            if urllib.parse.urlparse(href).scheme not in ("http", "https", "mailto"):
                 raise RuntimeError(f"Enllaç amb protocol no admès: {href}")
             text = f'<a href="{html.escape(href, quote=True)}">{text}</a>'
-
         result.append(text)
-
     return "".join(result)
 
 
-def render_blocks(blocks):
+def render_blocks(blocks, token):
     result = []
-
     for block in blocks:
         kind = block["type"]
         data = block.get(kind, {})
+        bid = html.escape(block["id"], quote=True)
         text = render_text(data.get("rich_text", []))
-
         children = ""
         if block.get("has_children"):
-            children = render_blocks(get_children(block["id"]))
+            children = render_blocks(get_children(block["id"], token), token)
 
         if kind == "paragraph":
-            result.append(f"<p>{text}</p>{children}")
+            out = f'<p id="{bid}" class="">{text}</p>{children}'
         elif kind in ("heading_1", "heading_2", "heading_3"):
-            level = kind[-1]
-            result.append(f"<h{level}>{text}</h{level}>{children}")
+            level = int(kind[-1])
+            out = f'<h{level} id="{bid}" class="">{text}</h{level}>{children}'
         elif kind == "bulleted_list_item":
-            result.append(f"<ul><li>{text}{children}</li></ul>")
+            out = (
+                f'<ul id="{bid}" class="bulleted-list">'
+                f'<li style="list-style-type:disc">{text}{children}</li></ul>'
+            )
         elif kind == "numbered_list_item":
-            result.append(f"<ol><li>{text}{children}</li></ol>")
+            out = (
+                f'<ol type="1" id="{bid}" class="numbered-list">'
+                f"<li>{text}{children}</li></ol>"
+            )
+        elif kind == "quote":
+            out = f'<blockquote id="{bid}" class="">{text}{children}</blockquote>'
         elif kind == "divider":
-            result.append("<hr/>")
+            out = f'<hr id="{bid}"/>'
         else:
-            # És més segur aturar-se que publicar una pàgina incompleta.
+            # Millor aturar-se que publicar una pàgina incompleta.
             raise RuntimeError(
                 f"Tipus de bloc no admès: {kind}. "
-                "Cal adaptar el programa abans de publicar-lo."
+                "Cal adaptar scripts/sync_notion.py abans de publicar."
             )
+        result.append(f'<div style="display:contents" dir="auto">{out}</div>')
+    return "".join(result)
 
-    return "\n".join(result)
+
+# Tot el que hi ha entre l'obertura de page-body i el </div></article> final.
+BODY_RE = re.compile(r'(<div class="page-body">)(.*)(</div></article>)', re.S)
 
 
 def main():
-    blocks = get_children(PAGE_ID)
+    token = os.environ.get("NOTION_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("Falta la variable d'entorn NOTION_TOKEN.")
+
+    blocks = get_children(PAGE_ID, token)
     if not blocks:
         raise RuntimeError("La pàgina no té blocs; no es modificarà el web.")
+    body = render_blocks(blocks, token)
 
-    body = render_blocks(blocks)
     original = INDEX.read_text(encoding="utf-8")
-
-    start_marker = '<div class="page-body">'
-    end_marker = "</div></article></body></html>"
-
-    if original.count(start_marker) != 1 or original.count(end_marker) != 1:
+    if original.count("</article>") != 1 or not BODY_RE.search(original):
         raise RuntimeError(
-            "No s'ha trobat l'estructura esperada d'index.html; "
-            "no es modificarà el fitxer."
+            "No s'ha trobat l'estructura esperada a index.html "
+            '(<div class="page-body"> ... </div></article>); no es modifica.'
         )
+    updated = BODY_RE.sub(lambda m: m.group(1) + body + m.group(3), original, count=1)
 
-    prefix, remainder = original.split(start_marker, 1)
-    _, suffix = remainder.rsplit(end_marker, 1)
-
-    updated = prefix + start_marker + "\n" + body + "\n" + end_marker + suffix
-    INDEX.write_text(updated, encoding="utf-8")
-    print("index.html generat correctament.")
+    if updated == original:
+        print("Cap canvi: index.html ja està al dia.")
+    else:
+        INDEX.write_text(updated, encoding="utf-8")
+        print("index.html actualitzat des de Notion.")
 
 
 if __name__ == "__main__":

@@ -1,26 +1,23 @@
-name: Sync Notion and publish website
+name: Sync Notion
+
+# Regenera index.html des de Notion i, si ha canviat, en fa commit a main.
+# GitHub Pages (desplegament des de la branca main) publica el canvi tot sol.
 
 on:
   schedule:
-    - cron: "17 * * * *"
-  workflow_dispatch:
-  push:
-    branches:
-      - main
+    - cron: "17 5 * * *"   # cada dia a les 05:17 UTC
+  workflow_dispatch:        # botó "Run workflow" a la pestanya Actions
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
 concurrency:
-  group: notion-pages
+  group: notion-sync
   cancel-in-progress: false
 
 jobs:
-  build:
+  sync:
     runs-on: ubuntu-latest
-
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -32,36 +29,12 @@ jobs:
 
       - name: Commit changes, if any
         run: |
-          if ! git diff --quiet -- index.html; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add index.html
-            git commit -m "Sync documentation from Notion"
-            git push
+          if git diff --quiet -- index.html; then
+            echo "Sense canvis."
+            exit 0
           fi
-
-      - name: Prepare website
-        run: |
-          mkdir -p "$RUNNER_TEMP/site"
-          rsync -a \
-            --exclude='.git' \
-            --exclude='.github' \
-            --exclude='scripts' \
-            ./ "$RUNNER_TEMP/site/"
-
-      - name: Upload website
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: ${{ runner.temp }}/site
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          git commit -m "Sync documentation from Notion"
+          git push
